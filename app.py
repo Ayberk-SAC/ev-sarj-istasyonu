@@ -1,5 +1,7 @@
 import os
+import re
 import json
+import base64
 from datetime import datetime
 import requests
 from flask import Flask, request, render_template_string, redirect, url_for, flash, jsonify
@@ -10,6 +12,8 @@ app.secret_key = "ev_sarj_gizli_anahtar"
 OCR_API_KEY = "K8160187568487488957"
 VERI_DOSYASI = "rezervasyonlar.json"
 SON_KAYITLAR = []
+SON_FOTO_B64 = ""
+SON_OCR_METIN = "Henüz kamera isteği gelmedi."
 
 
 def verileri_yukle():
@@ -26,128 +30,121 @@ def verileri_kaydet(liste):
         json.dump(liste, f, ensure_ascii=False, indent=2)
 
 
-def rakama_cevir(c):
-    donusum = {'O': '0', 'D': '0', 'Q': '0', 'I': '1', 'L': '1', 'Z': '2', 'S': '5', 'G': '6', 'F': '7', 'T': '7', 'B': '8'}
-    return donusum.get(c, c)
+def plaka_temizle(metin):
+    if not metin:
+        return ""
+    temiz = re.sub(r"[^A-Z0-9]", "", metin.upper())
+    if temiz.startswith("TR") and len(temiz) > 7:
+        temiz = temiz[2:]
 
+    # 1. Doğrudan Türk plakası formatı ara (Örn: 07SAC07, 34AB1234)
+    eslesme = re.search(r"(\d{2}[A-Z]{1,3}\d{2,4})", temiz)
+    if eslesme:
+        return eslesme.group(1)
 
-def harfe_cevir(c):
-    donusum = {'0': 'O', '1': 'I', '2': 'Z', '5': 'S', '8': 'B'}
-    return donusum.get(c, c)
-
-
-def turk_plaka_duzelt(ham):
-    temiz = "".join(ch for ch in ham.upper() if ch.isalnum())
-    if len(temiz) < 5 or len(temiz) > 8:
-        return temiz
-
+    # 2. OCR harf/rakam karışıklığını düzeltip tekrar ara (O->0, I->1 vb.)
+    duzeltme = {"O": "0", "Q": "0", "D": "0", "I": "1", "L": "1", "Z": "2", "S": "5", "B": "8"}
     karakterler = list(temiz)
-    karakterler[0] = rakama_cevir(karakterler[0])
-    karakterler[1] = rakama_cevir(karakterler[1])
-    karakterler[2] = harfe_cevir(karakterler[2])
-    karakterler[-2] = rakama_cevir(karakterler[-2])
-    karakterler[-1] = rakama_cevir(karakterler[-1])
+    for i in range(min(2, len(karakterler))):
+        if karakterler[i] in duzeltme:
+            karakterler[i] = duzeltme[karakterler[i]]
+    for i in range(max(2, len(karakterler) - 4), len(karakterler)):
+        if karakterler[i] in duzeltme:
+            karakterler[i] = duzeltme[karakterler[i]]
 
-    rakam_basladi = False
-    for i in range(3, len(karakterler) - 2):
-        if karakterler[i].isdigit():
-            rakam_basladi = True
-        karakterler[i] = rakama_cevir(karakterler[i]) if rakam_basladi else harfe_cevir(karakterler[i])
+    duzeltilmis = "".join(karakterler)
+    eslesme2 = re.search(r"(\d{2}[A-Z]{1,3}\d{2,4})", duzeltilmis)
+    if eslesme2:
+        return eslesme2.group(1)
 
-    return "".join(karakterler)
+    return ""
 
 
 HTML_SABLON = """
-<!DOCTYPE html>
+<!doctype html>
 <html lang="tr">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>EV Şarj İstasyonu Rezervasyon Sistemi</title>
-    <style>
-        body { font-family: 'Segoe UI', Tahoma, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 20px; }
-        .container { max-width: 720px; margin: 0 auto; }
-        .card { background: #1e293b; border-radius: 12px; padding: 22px; margin-bottom: 20px; box-shadow: 0 4px 15px rgba(0,0,0,0.3); }
-        h1 { margin-top: 0; color: #38bdf8; font-size: 24px; }
-        h2 { margin-top: 0; font-size: 18px; color: #e2e8f0; border-bottom: 1px solid #334155; padding-bottom: 8px; }
-        .form-row { display: flex; gap: 10px; }
-        input[type="text"] { flex: 1; padding: 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #fff; font-size: 16px; text-transform: uppercase; }
-        button { padding: 12px 20px; border: none; border-radius: 8px; background: #22c55e; color: #052e16; font-weight: bold; font-size: 15px; cursor: pointer; }
-        button:hover { background: #16a34a; }
-        .btn-sil { background: #ef4444; color: #fff; padding: 6px 12px; font-size: 13px; }
-        .btn-sil:hover { background: #dc2626; }
-        .alert { padding: 12px; border-radius: 8px; margin-bottom: 16px; background: #0284c7; color: #fff; font-weight: 500; }
-        table { width: 100%; border-collapse: collapse; margin-top: 10px; }
-        th, td { text-align: left; padding: 10px; border-bottom: 1px solid #334155; }
-        .badge-onay { background: #166534; color: #bbf7d0; padding: 4px 8px; border-radius: 6px; font-size: 12px; font-weight: bold; }
-        .badge-red { background: #991b1b; color: #fecaca; padding: 4px 8px; border-radius: 6px; font-size: 12px; font-weight: bold; }
-    </style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EV Şarj İstasyonu Plaka Sistemi</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 20px; }
+    .container { max-width: 720px; margin: auto; }
+    .card { background: #1e293b; border-radius: 12px; padding: 20px; margin-bottom: 20px; box-shadow: 0 4px 12px rgba(0,0,0,0.3); }
+    h1, h2 { margin-top: 0; color: #38bdf8; }
+    form.ekle { display: flex; gap: 10px; }
+    input[type=text] { flex: 1; padding: 12px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #fff; font-size: 16px; text-transform: uppercase; }
+    button { padding: 12px 18px; border: none; border-radius: 8px; background: #22c55e; color: #052e16; font-weight: bold; cursor: pointer; font-size: 15px; }
+    button.sil { background: #ef4444; color: #fff; padding: 6px 12px; font-size: 13px; }
+    ul { list-style: none; padding: 0; margin: 0; }
+    li { display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; background: #0f172a; border-radius: 8px; margin-bottom: 8px; font-weight: bold; letter-spacing: 1px; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 10px; border-bottom: 1px solid #334155; }
+    .onay { color: #4ade80; font-weight: bold; }
+    .red { color: #f87171; font-weight: bold; }
+    .okunamadi { color: #facc15; font-weight: bold; }
+    .msg { background: #0284c7; padding: 10px 14px; border-radius: 8px; margin-bottom: 15px; }
+    .debug-box { background: #0f172a; padding: 12px; border-radius: 8px; border: 1px solid #334155; }
+    img.cam-preview { max-width: 100%; border-radius: 8px; margin-top: 10px; border: 1px solid #475569; }
+  </style>
 </head>
 <body>
 <div class="container">
-    <div class="card">
-        <h1>⚡ Akıllı EV Şarj İstasyonu</h1>
-        <p style="color:#94a3b8; margin-bottom:16px;">İstasyon girişi için aracınızın plakasını aşağıdan rezerve edebilirsiniz.</p>
+  <h1>⚡ EV Şarj İstasyonu Rezervasyon</h1>
 
-        {% with messages = get_flashed_messages() %}
-          {% if messages %}
-            {% for msg in messages %}
-              <div class="alert">{{ msg }}</div>
-            {% endfor %}
-          {% endif %}
-        {% endwith %}
+  {% with messages = get_flashed_messages() %}
+    {% if messages %}
+      {% for m in messages %}<div class="msg">{{ m }}</div>{% endfor %}
+    {% endif %}
+  {% endwith %}
 
-        <form action="/rezervasyon_ekle" method="POST" class="form-row">
-            <input type="text" name="plaka" placeholder="Örn: 07 SAC 07" required maxlength="10">
-            <button type="submit">Rezervasyon Yap</button>
+  <div class="card">
+    <h2>Yeni Plaka Rezervasyonu</h2>
+    <form class="ekle" method="post" action="/ekle">
+      <input type="text" name="plaka" placeholder="Örn: 07SAC07" required>
+      <button type="submit">Rezervasyon Yap</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>Kayıtlı Rezervasyonlar ({{ plakalar|length }})</h2>
+    <ul>
+      {% for p in plakalar %}
+      <li>
+        <span>{{ p }}</span>
+        <form method="post" action="/sil/{{ p }}" style="margin:0;">
+          <button type="submit" class="sil">Sil</button>
         </form>
-    </div>
+      </li>
+      {% endfor %}
+    </ul>
+  </div>
 
-    <div class="card">
-        <h2>📋 Aktif Rezervasyonlar ({{ plakalar|length }})</h2>
-        {% if plakalar %}
-        <table>
-            <tr><th>Plaka</th><th style="text-align:right;">İşlem</th></tr>
-            {% for p in plakalar %}
-            <tr>
-                <td><strong>{{ p }}</strong></td>
-                <td style="text-align:right;">
-                    <form action="/rezervasyon_sil" method="POST" style="display:inline;">
-                        <input type="hidden" name="plaka" value="{{ p }}">
-                        <button type="submit" class="btn-sil">İptal Et</button>
-                    </form>
-                </td>
-            </tr>
-            {% endfor %}
-        </table>
-        {% else %}
-        <p style="color:#94a3b8;">Henüz kayıtlı rezervasyon bulunmuyor.</p>
-        {% endif %}
+  <div class="card">
+    <h2>Son Kamera Görüntüsü & OCR Teşhis</h2>
+    <div class="debug-box">
+      <div><strong>OCR Ham Çıktısı:</strong> {{ son_ocr }}</div>
+      {% if son_foto %}
+        <img class="cam-preview" src="data:image/jpeg;base64,{{ son_foto }}" alt="ESP32-CAM Görüntüsü">
+      {% else %}
+        <p style="color:#94a3b8; margin-bottom:0;">Henüz kameradan fotoğraf gönderilmedi.</p>
+      {% endif %}
     </div>
+  </div>
 
-    <div class="card">
-        <h2>📷 İstasyon Giriş Kontrol Geçmişi</h2>
-        {% if kayitlar %}
-        <table>
-            <tr><th>Saat</th><th>Okunan Plaka</th><th>Durum</th></tr>
-            {% for k in kayitlar %}
-            <tr>
-                <td>{{ k.saat }}</td>
-                <td><strong>{{ k.plaka }}</strong></td>
-                <td>
-                    {% if k.durum == 'ONAY' %}
-                        <span class="badge-onay">ONAYLANDI - BARİYER AÇILDI</span>
-                    {% else %}
-                        <span class="badge-red">REZERVASYON YOK - RED</span>
-                    {% endif %}
-                </td>
-            </tr>
-            {% endfor %}
-        </table>
-        {% else %}
-        <p style="color:#94a3b8;">Henüz kapıdan araç geçiş denemesi yapılmadı.</p>
-        {% endif %}
-    </div>
+  <div class="card">
+    <h2>Giriş Geçmişi</h2>
+    <table>
+      <tr><th>Saat</th><th>Okunan Plaka</th><th>Durum</th></tr>
+      {% for k in kayitlar %}
+      <tr>
+        <td>{{ k.saat }}</td>
+        <td>{{ k.plaka or "-" }}</td>
+        <td class="{{ k.durum|lower }}">{{ k.durum }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+  </div>
 </div>
 </body>
 </html>
@@ -155,80 +152,95 @@ HTML_SABLON = """
 
 
 @app.route("/")
-def ana_sayfa():
+def index():
     plakalar = verileri_yukle()
-    return render_template_string(HTML_SABLON, plakalar=plakalar, kayitlar=SON_KAYITLAR)
+    return render_template_string(
+        HTML_SABLON,
+        plakalar=plakalar,
+        kayitlar=list(reversed(SON_KAYITLAR[-15:])),
+        son_foto=SON_FOTO_B64,
+        son_ocr=SON_OCR_METIN,
+    )
 
 
-@app.route("/rezervasyon_ekle", methods=["POST"])
-def rezervasyon_ekle():
-    ham_plaka = request.form.get("plaka", "")
-    plaka = "".join(ch for ch in ham_plaka.upper() if ch.isalnum())
-
-    if len(plaka) < 5 or len(plaka) > 8:
-        flash("Hatalı plaka formatı! Lütfen geçerli bir plaka girin (Örn: 07 SAC 07).")
-        return redirect(url_for("ana_sayfa"))
-
-    plakalar = verileri_yukle()
-    if plaka in plakalar:
-        flash(f"{plaka} plakası için zaten aktif bir rezervasyon var.")
+@app.route("/ekle", methods=["POST"])
+def ekle():
+    ham = request.form.get("plaka", "")
+    temiz = re.sub(r"[^A-Z0-9]", "", ham.upper())
+    if len(temiz) >= 5:
+        plakalar = verileri_yukle()
+        if temiz not in plakalar:
+            plakalar.append(temiz)
+            verileri_kaydet(plakalar)
+            flash(f"{temiz} rezervasyon listesine eklendi.")
+        else:
+            flash(f"{temiz} zaten kayıtlı.")
     else:
-        plakalar.append(plaka)
-        verileri_kaydet(plakalar)
-        flash(f"{plaka} plakası için rezervasyon başarıyla oluşturuldu!")
-
-    return redirect(url_for("ana_sayfa"))
+        flash("Geçerli bir plaka girin.")
+    return redirect(url_for("index"))
 
 
-@app.route("/rezervasyon_sil", methods=["POST"])
-def rezervasyon_sil():
-    plaka = request.form.get("plaka", "")
+@app.route("/sil/<plaka>", methods=["POST"])
+def sil(plaka):
     plakalar = verileri_yukle()
     if plaka in plakalar:
         plakalar.remove(plaka)
         verileri_kaydet(plakalar)
-        flash(f"{plaka} rezervasyonu silindi.")
-    return redirect(url_for("ana_sayfa"))
+        flash(f"{plaka} silindi.")
+    return redirect(url_for("index"))
 
 
 @app.route("/api/plaka_kontrol", methods=["POST"])
 def plaka_kontrol():
-    resim_verisi = request.data
-    if not resim_verisi:
+    global SON_FOTO_B64, SON_OCR_METIN
+
+    img_bytes = request.get_data()
+    if not img_bytes:
+        SON_OCR_METIN = "HATA: ESP32 boş veri gönderdi."
         return jsonify({"durum": "OKUNAMADI", "plaka": ""})
+
+    SON_FOTO_B64 = base64.b64encode(img_bytes).decode("utf-8")
+    saat = datetime.now().strftime("%H:%M:%S")
 
     try:
-        r = requests.post(
+        resp = requests.post(
             "https://api.ocr.space/parse/image",
-            files={"file": ("plate.jpg", resim_verisi, "image/jpeg")},
-            data={"apikey": OCR_API_KEY, "language": "eng", "OCREngine": "2", "scale": "true"},
-            timeout=6
+            files={"file": ("plaka.jpg", img_bytes, "image/jpeg")},
+            data={
+                "apikey": OCR_API_KEY,
+                "language": "eng",
+                "isOverlayRequired": "false",
+                "scale": "true",
+                "OCREngine": "2",
+            },
+            timeout=15,
         )
-        sonuc = r.json()
+        sonuc = resp.json()
+
+        if sonuc.get("IsErroredOnProcessing"):
+            hata = str(sonuc.get("ErrorMessage", "OCR Islem Hatasi"))
+            SON_OCR_METIN = f"OCR API Hatası: {hata}"
+            SON_KAYITLAR.append({"saat": saat, "plaka": "", "durum": "OKUNAMADI"})
+            return jsonify({"durum": "OKUNAMADI", "plaka": ""})
+
         parsed = sonuc.get("ParsedResults", [])
-        ham_metin = parsed[0].get("ParsedText", "") if parsed else ""
-        okunan_plaka = turk_plaka_duzelt(ham_metin)
+        ham_metin = parsed[0].get("ParsedText", "").strip() if parsed else ""
+        SON_OCR_METIN = ham_metin if ham_metin else "(Boş döndü - görüntü bulanık veya karanlık)"
+
+        plaka = plaka_temizle(ham_metin)
+        if not plaka:
+            SON_KAYITLAR.append({"saat": saat, "plaka": ham_metin[:15], "durum": "OKUNAMADI"})
+            return jsonify({"durum": "OKUNAMADI", "plaka": ""})
+
+        rezervasyonlar = verileri_yukle()
+        durum = "ONAY" if plaka in rezervasyonlar else "RED"
+        SON_KAYITLAR.append({"saat": saat, "plaka": plaka, "durum": durum})
+        return jsonify({"durum": durum, "plaka": plaka})
+
     except Exception as e:
-        print("OCR Hatasi:", e)
+        SON_OCR_METIN = f"Sunucu İstisnası: {str(e)}"
+        SON_KAYITLAR.append({"saat": saat, "plaka": "", "durum": "OKUNAMADI"})
         return jsonify({"durum": "OKUNAMADI", "plaka": ""})
-
-    print(f"[{datetime.now().strftime('%H:%M:%S')}] Okunan Plaka: {okunan_plaka}")
-
-    if len(okunan_plaka) < 5:
-        return jsonify({"durum": "OKUNAMADI", "plaka": ""})
-
-    kayitli_plakalar = verileri_yukle()
-    eslesti = any(kayitli in okunan_plaka for kayitli in kayitli_plakalar)
-    durum = "ONAY" if eslesti else "RED"
-
-    SON_KAYITLAR.insert(0, {
-        "saat": datetime.now().strftime("%H:%M:%S"),
-        "plaka": okunan_plaka,
-        "durum": durum
-    })
-    del SON_KAYITLAR[15:]
-
-    return jsonify({"durum": durum, "plaka": okunan_plaka})
 
 
 if __name__ == "__main__":
